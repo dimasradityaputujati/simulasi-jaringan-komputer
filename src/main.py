@@ -1,4 +1,7 @@
-"""Entry point TUI: hanya input, pemanggilan service, penanganan exception, dan cetak hasil.
+"""Entry point TUI (Rich, tema Dracula sederhana).
+
+Isi modul ini hanya: pembacaan input, pemanggilan service, penanganan exception,
+dan pencetakan hasil. Bentuk tampilan ada di tampilan.py.
 
 Jalankan dari folder src/:  python main.py
 """
@@ -6,330 +9,470 @@ Jalankan dari folder src/:  python main.py
 from __future__ import annotations
 
 import sys
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
+try:
+    from rich.console import Console, RenderableType
+    from rich.markup import escape
+    from rich.prompt import Confirm, IntPrompt, Prompt
+except ModuleNotFoundError:
+    sys.exit("Modul 'rich' belum terpasang. Jalankan: pip install -r requirements.txt")
+
+import tampilan
 from database import Database
 from exceptions import JaringanError
 from service import JaringanService
 
+# (label, aksi, keterangan singkat)
+Opsi = tuple[str, Callable[[], None], str]
 
-def tanya(teks: str) -> str:
-    return input(teks).strip()
-
-
-def jeda() -> None:
-    input("\nTekan Enter untuk kembali ke menu...")
+PERINTAH_KEMBALI = "kembali"
 
 
-def tanya_opsional(teks: str) -> Optional[str]:
-    nilai = tanya(teks)
-    return nilai if nilai else None
+class Kembali(Exception):
+    """Pengguna membatalkan isian dan ingin kembali ke menu."""
+
+
+class _BisaKembali:
+    """Campuran untuk prompt Rich: jawaban 'kembali' membatalkan aksi yang berjalan."""
+
+    def process_response(self, value: str) -> Any:
+        if value.strip().lower() == PERINTAH_KEMBALI:
+            raise Kembali
+        return super().process_response(value)  # type: ignore[misc]
+
+
+class Tanya(_BisaKembali, Prompt):
+    illegal_choice_message = "[prompt.invalid.choice]Pilihan tidak tersedia, coba lagi."
+
+
+class TanyaAngka(_BisaKembali, IntPrompt):
+    validate_error_message = "[prompt.invalid]Masukkan bilangan bulat."
+    illegal_choice_message = "[prompt.invalid.choice]Nomor tidak ada di daftar, coba lagi."
+
+
+class TanyaYaTidak(_BisaKembali, Confirm):
+    validate_error_message = "[prompt.invalid]Ketik y atau n."
 
 
 class Aplikasi:
-    def __init__(self, service: JaringanService) -> None:
+    def __init__(
+        self,
+        service: JaringanService,
+        console: Optional[Console] = None,
+        nama_db: str = "",
+    ) -> None:
         self.service = service
-        self.keluar = False
+        self.console = console or tampilan.buat_console()
+        self.nama_db = nama_db
 
-    # ---------- utilitas ----------
+    # ---------- input ----------
 
-    def jalankan(self, aksi: Callable[[], None]) -> None:
+    def tanya(self, label: str, **opsi: Any) -> Any:
+        jawaban = Tanya.ask(f"[aksen]›[/] {label}", console=self.console, **opsi)
+        return jawaban.strip() if isinstance(jawaban, str) else jawaban
+
+    def tanya_opsional(self, label: str) -> Optional[str]:
+        return self.tanya(label, default=None) or None
+
+    def angka(self, label: str, **opsi: Any) -> Any:
+        return TanyaAngka.ask(f"[aksen]›[/] {label}", console=self.console, **opsi)
+
+    def yakin(self, label: str) -> bool:
+        return TanyaYaTidak.ask(f"[aksen]›[/] {label}", console=self.console, default=False)
+
+    def pilih_nomor(self, label: str, jumlah: int) -> int:
+        """Nomor 1..jumlah dari daftar yang baru ditampilkan; 0 berarti kembali."""
+        nomor = self.angka(
+            f"{label} [redup](0 = kembali)[/]",
+            choices=[str(n) for n in range(jumlah + 1)],
+            show_choices=False,
+        )
+        if nomor == 0:
+            raise Kembali
+        return nomor
+
+    def jeda(self) -> None:
+        self.console.input("\n[redup]Tekan Enter untuk kembali ke menu...[/]")
+
+    # ---------- keluaran ----------
+
+    def cetak(self, *isi: RenderableType) -> None:
+        for bagian in isi:
+            self.console.print(bagian)
+
+    def hasil(self, *isi: RenderableType) -> None:
+        """Cetak hasil aksi, dipisah satu baris kosong dari isian."""
+        self.cetak("", *isi)
+
+    def info(self, teks: str) -> None:
+        self.cetak(tampilan.pesan_info(teks))
+
+    def ok(self, teks: str) -> None:
+        self.hasil(tampilan.pesan_ok(teks))
+
+    def layar(self, tab: str, *isi: RenderableType) -> None:
+        """Layar aksi: header, lalu prompt dan hasil mengalir ke bawah."""
+        self.console.clear()
+        self.cetak(tampilan.header(tab, self.nama_db, self.console.width), "", *isi)
+
+    def layar_menu(
+        self,
+        tab: str,
+        menu: RenderableType,
+        isi: Optional[RenderableType],
+        pintasan: Sequence[tuple[str, str]],
+    ) -> None:
+        """Layar menu penuh berbentuk rich Layout: header, menu | isi, footer.
+
+        Satu baris terbawah disisakan untuk prompt pilihan.
+        """
+        layout, tinggi = tampilan.dashboard(
+            tampilan.header(tab, self.nama_db, self.console.width),
+            menu,
+            isi,
+            tampilan.footer(pintasan),
+            self.console,
+            tinggi_layar=self.console.height - 1,
+        )
+        self.console.clear()
+        self.console.print(layout, height=tinggi)
+
+    def petunjuk_perangkat(self, router_saja: bool = False) -> None:
+        if router_saja:
+            nama = [router.nama for router in self.service.daftar_router()]
+            self.info("Router tersedia: " + (", ".join(nama) or "belum ada router"))
+            return
+        nama = [perangkat.nama for perangkat in self.service.daftar_perangkat()]
+        if nama:
+            self.info("Perangkat tersedia: " + ", ".join(nama))
+
+    def petunjuk_interface(self, nama_perangkat: str) -> list[str]:
+        """Tampilkan interface milik perangkat; sekaligus memastikan perangkatnya ada."""
+        daftar = [iface.nama for iface in self.service.daftar_interface(nama_perangkat)]
+        self.info(f"Interface {nama_perangkat}: " + (", ".join(daftar) or "belum ada"))
+        return daftar
+
+    # ---------- kerangka menu ----------
+
+    def jalankan(self, tab: str, judul: str, aksi: Callable[[], None]) -> None:
+        self.layar(
+            tab,
+            tampilan.judul_aksi(judul),
+            tampilan.pesan_info(
+                f"Ketik '{PERINTAH_KEMBALI}' atau tekan Ctrl+C di isian mana pun untuk kembali ke menu."
+            ),
+        )
         try:
             aksi()
+        except (Kembali, KeyboardInterrupt):
+            return
         except JaringanError as galat:
-            jejak = getattr(galat, "jejak", None)
-            if jejak:
-                for baris in jejak:
-                    print(baris)
-            print(f"Kesalahan: {galat}")
+            self.hasil(tampilan.pesan_galat(str(galat)))
         except ValueError:
-            print("Kesalahan: input harus berupa angka.")
-        finally:
-            jeda()
+            self.hasil(tampilan.pesan_galat("input harus berupa angka."))
+        self.jeda()
 
-    def menu(self, judul: str, opsi: list[tuple[str, Callable[[], None]]]) -> None:
-        while not self.keluar:
-            print(f"\n--- {judul} ---")
-            for nomor, (label, _aksi) in enumerate(opsi, start=1):
-                print(f"{nomor}. {label}")
-            print("0. Kembali")
-            pilihan = tanya("Pilihan: ")
+    def menu(self, tab: str, opsi: Sequence[Opsi]) -> None:
+        daftar = [(str(nomor), label, ket) for nomor, (label, _a, ket) in enumerate(opsi, 1)]
+        daftar.append(("0", "Kembali", "ke beranda"))
+        pintasan = [(f"1-{len(opsi)}", "pilih aksi"), ("0", "kembali"), ("Ctrl+C", "keluar")]
+        while True:
+            self.layar_menu(tab, tampilan.panel_menu(tab, daftar), None, pintasan)
+            try:
+                pilihan = self.tanya("Pilih", choices=[k for k, _l, _k in daftar], show_choices=False)
+            except Kembali:
+                return
             if pilihan == "0":
                 return
-            cocok = [aksi for nomor, (_label, aksi) in enumerate(opsi, start=1) if str(nomor) == pilihan]
-            if not cocok:
-                print("Pilihan tidak valid.")
-                continue
-            self.jalankan(cocok[0])
+            label, aksi, _ket = opsi[int(pilihan) - 1]
+            self.jalankan(tab, label, aksi)
+
+    def ringkasan(self) -> RenderableType:
+        try:
+            return tampilan.panel_ringkasan(
+                self.service.daftar_perangkat(),
+                len(self.service.daftar_koneksi()),
+                self.service.riwayat(3),
+            )
+        except JaringanError as galat:
+            return tampilan.panel_galat_ringkasan(str(galat))
 
     # ---------- perangkat ----------
 
     def tambah_perangkat(self) -> None:
-        tipe = tanya("Tipe (PC/Router/Switch): ")
-        nama = tanya("Hostname: ")
-        ip = tanya_opsional("IP (kosongkan untuk switch tanpa IP): ")
-        mac = tanya("MAC (AA:BB:CC:DD:EE:FF): ")
-        prefix = tanya("Prefix (Enter = 24): ") or "24"
-        perangkat = self.service.tambah_perangkat(
-            tipe, nama, ip, mac, int(prefix)
-        )
-        print(f"Perangkat ditambahkan: {perangkat.info()}")
+        tipe = self.tanya("Tipe", choices=["PC", "Router", "Switch"], case_sensitive=False)
+        nama = self.tanya("Hostname")
+        ip = self.tanya_opsional("IP [redup](kosongkan untuk switch tanpa IP)[/]")
+        mac = self.tanya("MAC [redup](AA:BB:CC:DD:EE:FF)[/]")
+        prefix = self.angka("Prefix", default=24)
+        perangkat = self.service.tambah_perangkat(tipe, nama, ip, mac, prefix)
+        self.ok(f"Perangkat ditambahkan: {perangkat.info()}")
 
     def daftar_perangkat(self) -> None:
         daftar = self.service.daftar_perangkat()
         if not daftar:
-            print("Belum ada perangkat.")
+            self.info("Belum ada perangkat.")
             return
-        print(f"{'No':<3} {'Tipe':<7} {'Nama':<12} {'IP':<16} {'Status':<8}")
-        for nomor, perangkat in enumerate(daftar, start=1):
-            status = "online" if perangkat.online else "offline"
-            print(f"{nomor:<3} {perangkat.__class__.__name__:<7} {perangkat.nama:<12} "
-                  f"{perangkat.ip or '-':<16} {status:<8}")
+        self.hasil(tampilan.panel(tampilan.tabel_perangkat(daftar), f"Perangkat · {len(daftar)}"))
 
     def cari_perangkat(self) -> None:
-        nama = tanya("Hostname: ")
-        perangkat = self.service.cari_perangkat(nama)
-        print(perangkat.info())
-        print(f"MAC: {perangkat.mac or '-'}")
-        for iface in perangkat.daftar_interface:
-            status = "aktif" if iface.aktif else "nonaktif"
-            print(f"  - {iface.nama:<8} {iface.ip or '-':<15} "
-                  f"prefix {iface.prefix:<3} {iface.mac} [{status}]")
+        self.petunjuk_perangkat()
+        perangkat = self.service.cari_perangkat(self.tanya("Hostname"))
+        self.hasil(
+            tampilan.panel(tampilan.detail_perangkat(perangkat), perangkat.nama, padding=(1, 2))
+        )
 
     def ubah_ip(self) -> None:
-        nama = tanya("Hostname: ")
-        iface = tanya("Nama interface (eth0/port1): ")
-        ip = tanya("IP baru: ")
+        self.petunjuk_perangkat()
+        nama = self.tanya("Hostname")
+        daftar = self.petunjuk_interface(nama)
+        bawaan = "eth0" if "eth0" in daftar or not daftar else daftar[0]
+        iface = self.tanya("Interface", default=bawaan)
+        ip = self.tanya("IP baru")
         self.service.ubah_ip(nama, ip, iface)
-        print("IP berhasil diubah.")
+        self.ok(f"IP {nama}:{iface} sekarang {ip}.")
 
     def ubah_status(self) -> None:
-        nama = tanya("Hostname: ")
-        nilai = tanya("Status (online/offline): ").lower()
-        if nilai not in ("online", "offline"):
-            print("Status harus online atau offline.")
-            return
+        self.petunjuk_perangkat()
+        nama = self.tanya("Hostname")
+        nilai = self.tanya("Status", choices=["online", "offline"], case_sensitive=False)
         self.service.ubah_status_perangkat(nama, nilai == "online")
-        print(f"{nama} sekarang {nilai}.")
+        self.ok(f"{nama} sekarang {nilai}.")
 
     def hapus_perangkat(self) -> None:
-        nama = tanya("Hostname yang dihapus: ")
-        konfirmasi = tanya(f"Yakin hapus {nama}? (y/n): ").lower()
-        if konfirmasi != "y":
-            print("Dibatalkan.")
+        self.petunjuk_perangkat()
+        nama = self.tanya("Hostname yang dihapus")
+        if not self.yakin(f"Yakin hapus [bold]{escape(nama)}[/]?"):
+            self.info("Dibatalkan.")
             return
         self.service.hapus_perangkat(nama)
-        print("Perangkat dihapus.")
+        self.ok(f"Perangkat {nama} dihapus.")
 
     # ---------- interface ----------
 
     def tambah_interface(self) -> None:
-        nama = tanya("Hostname perangkat: ")
-        nama_iface = tanya("Nama interface (port2/eth1): ")
-        mac = tanya("MAC: ")
-        ip = tanya_opsional("IP (kosongkan bila tanpa IP): ")
-        prefix = int(tanya("Prefix (Enter = 24): ") or "24")
+        self.petunjuk_perangkat()
+        nama = self.tanya("Hostname perangkat")
+        self.petunjuk_interface(nama)
+        nama_iface = self.tanya("Nama interface baru [redup](eth1 / port2)[/]")
+        mac = self.tanya("MAC")
+        ip = self.tanya_opsional("IP [redup](kosongkan bila tanpa IP)[/]")
+        prefix = self.angka("Prefix", default=24)
         iface = self.service.tambah_interface(nama, nama_iface, mac, ip, prefix)
-        print(f"Interface {iface.nama} ditambahkan ke {nama}.")
+        self.ok(f"Interface {iface.nama} ditambahkan ke {nama}.")
 
     def daftar_interface(self) -> None:
-        nama = tanya("Hostname perangkat: ")
+        self.petunjuk_perangkat()
+        nama = self.tanya("Hostname perangkat")
         daftar = self.service.daftar_interface(nama)
         if not daftar:
-            print("Belum ada interface.")
+            self.info("Belum ada interface.")
             return
-        for iface in daftar:
-            status = "aktif" if iface.aktif else "nonaktif"
-            print(f"{iface.nama:<8} {iface.mac}  {iface.ip or '-':<15} "
-                  f"prefix {iface.prefix:<3} {status}")
+        self.hasil(tampilan.panel(tampilan.tabel_interface(daftar), f"Interface {nama}"))
 
     def ubah_interface(self) -> None:
-        nama = tanya("Hostname perangkat: ")
-        nama_iface = tanya("Nama interface: ")
-        ip = tanya_opsional("IP baru (kosongkan bila tetap): ")
-        prefix_teks = tanya_opsional("Prefix baru (kosongkan bila tetap): ")
-        status_teks = tanya_opsional("Status (aktif/nonaktif, kosongkan bila tetap): ")
-        prefix = int(prefix_teks) if prefix_teks else None
-        aktif = None
-        if status_teks:
-            aktif = status_teks.lower() == "aktif"
+        self.petunjuk_perangkat()
+        nama = self.tanya("Hostname perangkat")
+        self.petunjuk_interface(nama)
+        nama_iface = self.tanya("Nama interface")
+        self.info("Kosongkan isian yang tidak ingin diubah.")
+        ip = self.tanya_opsional("IP baru")
+        prefix = self.angka("Prefix baru", default=None)
+        status = self.tanya("Status", choices=["aktif", "nonaktif"], default=None)
+        aktif = None if status is None else status == "aktif"
         self.service.ubah_interface(nama, nama_iface, ip, prefix, aktif)
-        print("Interface diperbarui.")
+        self.ok(f"Interface {nama}:{nama_iface} diperbarui.")
 
     def hapus_interface(self) -> None:
-        nama = tanya("Hostname perangkat: ")
-        nama_iface = tanya("Nama interface: ")
+        self.petunjuk_perangkat()
+        nama = self.tanya("Hostname perangkat")
+        self.petunjuk_interface(nama)
+        nama_iface = self.tanya("Nama interface")
         self.service.hapus_interface(nama, nama_iface)
-        print("Interface dihapus.")
+        self.ok(f"Interface {nama}:{nama_iface} dihapus.")
 
     # ---------- koneksi ----------
 
     def hubungkan(self) -> None:
-        a = tanya("Perangkat A: ")
-        iface_a = tanya("Interface A: ")
-        b = tanya("Perangkat B: ")
-        iface_b = tanya("Interface B: ")
-        bandwidth = int(tanya("Bandwidth Mbps: "))
+        self.petunjuk_perangkat()
+        a = self.tanya("Perangkat A")
+        self.petunjuk_interface(a)
+        iface_a = self.tanya("Interface A")
+        b = self.tanya("Perangkat B")
+        self.petunjuk_interface(b)
+        iface_b = self.tanya("Interface B")
+        bandwidth = self.angka("Bandwidth Mbps", default=100)
         koneksi = self.service.hubungkan(a, iface_a, b, iface_b, bandwidth)
-        print(f"Terhubung: {koneksi}")
+        self.ok(f"Terhubung: {koneksi}")
 
     def putuskan(self) -> None:
-        daftar = self.service.daftar_koneksi()
+        daftar = self.service.daftar_koneksi_ber_id()
         if not daftar:
-            print("Belum ada koneksi.")
+            self.info("Belum ada koneksi.")
             return
-        for nomor, koneksi in enumerate(daftar, start=1):
-            print(f"{nomor}. {koneksi}")
-        pilihan = tanya("Nomor koneksi yang diputus: ")
-        if not pilihan.isdigit() or not 1 <= int(pilihan) <= len(daftar):
-            print("Nomor tidak valid.")
-            return
-        self.service.putuskan(int(pilihan))
-        print("Koneksi diputus.")
+        self.hasil(tampilan.panel(tampilan.tabel_koneksi([k for _id, k in daftar]), "Koneksi"))
+        nomor = self.pilih_nomor("Nomor koneksi yang diputus", len(daftar))
+        koneksi_id, koneksi = daftar[nomor - 1]
+        self.service.putuskan(koneksi_id)
+        self.ok(f"Koneksi diputus: {koneksi}")
 
     def daftar_koneksi(self) -> None:
         daftar = self.service.daftar_koneksi()
         if not daftar:
-            print("Belum ada koneksi.")
+            self.info("Belum ada koneksi.")
             return
-        for nomor, koneksi in enumerate(daftar, start=1):
-            print(f"{nomor}. {koneksi}")
+        self.hasil(tampilan.panel(tampilan.tabel_koneksi(daftar), f"Koneksi · {len(daftar)}"))
 
     # ---------- routing ----------
 
     def tambah_rute(self) -> None:
-        nama = tanya("Hostname router: ")
-        network = tanya("Network tujuan (contoh 192.168.10.0): ")
-        prefix = int(tanya("Prefix (contoh 24): "))
-        next_hop = tanya("Next hop IP: ")
-        iface = tanya("Interface keluar: ")
+        self.petunjuk_perangkat(router_saja=True)
+        nama = self.tanya("Hostname router")
+        rute = self.service.daftar_rute_ber_id(nama)
+        if rute:
+            self.cetak(tampilan.panel(tampilan.tabel_rute([r for _id, r in rute]), f"Rute {nama} saat ini"))
+        network = self.tanya("Network tujuan [redup](contoh 192.168.10.0)[/]")
+        prefix = self.angka("Prefix", default=24)
+        next_hop = self.tanya("Next hop IP")
+        self.petunjuk_interface(nama)
+        iface = self.tanya("Interface keluar")
         self.service.tambah_rute(nama, network, prefix, next_hop, iface)
-        print("Rute ditambahkan.")
+        self.ok(f"Rute {network}/{prefix} via {next_hop} ditambahkan ke {nama}.")
 
     def daftar_rute(self) -> None:
-        nama = tanya("Hostname router: ")
-        daftar = self.service.daftar_rute(nama)
+        self.petunjuk_perangkat(router_saja=True)
+        nama = self.tanya("Hostname router")
+        daftar = self.service.daftar_rute_ber_id(nama)
         if not daftar:
-            print("Belum ada rute.")
+            self.info("Belum ada rute.")
             return
-        print(f"{'No':<3} {'Network':<18} {'Prefix':<7} {'Next hop':<16} Interface")
-        for nomor, (network, prefix, next_hop, iface) in enumerate(daftar, start=1):
-            print(f"{nomor:<3} {network:<18} {prefix:<7} {next_hop:<16} {iface}")
+        self.hasil(tampilan.panel(tampilan.tabel_rute([r for _id, r in daftar]), f"Rute {nama}"))
 
     def hapus_rute(self) -> None:
-        nama = tanya("Hostname router: ")
-        daftar = self.service.daftar_rute(nama)
+        self.petunjuk_perangkat(router_saja=True)
+        nama = self.tanya("Hostname router")
+        daftar = self.service.daftar_rute_ber_id(nama)
         if not daftar:
-            print("Belum ada rute.")
+            self.info("Belum ada rute.")
             return
-        for nomor, (network, prefix, next_hop, iface) in enumerate(daftar, start=1):
-            print(f"{nomor}. {network}/{prefix} via {next_hop} ({iface})")
-        pilihan = tanya("Nomor rute yang dihapus: ")
-        if not pilihan.isdigit() or not 1 <= int(pilihan) <= len(daftar):
-            print("Nomor tidak valid.")
-            return
-        self.service.hapus_rute(int(pilihan))
-        print("Rute dihapus.")
+        self.hasil(tampilan.panel(tampilan.tabel_rute([r for _id, r in daftar]), f"Rute {nama}"))
+        nomor = self.pilih_nomor("Nomor rute yang dihapus", len(daftar))
+        rute_id, (network, prefix, next_hop, _iface) = daftar[nomor - 1]
+        self.service.hapus_rute(rute_id)
+        self.ok(f"Rute {network}/{prefix} via {next_hop} dihapus dari {nama}.")
 
     # ---------- paket ----------
 
     def kirim_paket(self) -> None:
-        sumber = tanya("IP sumber: ")
-        tujuan = tanya("IP tujuan: ")
-        payload = tanya("Payload (contoh GET /index.html): ")
-        hasil = self.service.kirim_paket(sumber, tujuan, payload)
-        for baris in hasil["jejak"]:
-            print(baris)
-        print(f"Status: {hasil['status']}")
+        alamat = [f"{p.nama} {p.ip}" for p in self.service.daftar_perangkat() if p.ip]
+        if alamat:
+            self.info("IP tersedia: " + ", ".join(alamat))
+        sumber = self.tanya("IP sumber")
+        tujuan = self.tanya("IP tujuan")
+        payload = self.tanya("Payload [redup](contoh GET /index.html)[/]")
+        try:
+            hasil = self.service.kirim_paket(sumber, tujuan, payload)
+        except JaringanError as galat:
+            jejak = getattr(galat, "jejak", None)
+            if not jejak:
+                raise
+            self.hasil(
+                tampilan.panel_jejak(sumber, tujuan, payload, jejak, False, pesan=str(galat))
+            )
+            return
+        self.hasil(
+            tampilan.panel_jejak(
+                sumber, tujuan, payload, hasil["jejak"], True, nama_sumber=hasil["sumber"]
+            )
+        )
 
     def riwayat(self) -> None:
-        jumlah_teks = tanya("Jumlah log terakhir (Enter = 10): ") or "10"
-        if not jumlah_teks.isdigit() or int(jumlah_teks) <= 0:
-            print("Jumlah harus bilangan positif.")
+        jumlah = self.angka("Jumlah log terakhir", default=10)
+        if jumlah <= 0:
+            self.info("Jumlah harus bilangan positif.")
             return
-        daftar = self.service.riwayat(int(jumlah_teks))
+        daftar = self.service.riwayat(jumlah)
         if not daftar:
-            print("Belum ada riwayat pengiriman.")
+            self.info("Belum ada riwayat pengiriman.")
             return
-        for baris in daftar:
-            print(f"[{baris['waktu']}] {baris['sumber']} -> {baris['tujuan']} "
-                  f"{baris['status']} ({baris['keterangan']})")
+        self.hasil(tampilan.panel(tampilan.tabel_riwayat(daftar), f"Riwayat · {len(daftar)}"))
 
-    # ---------- menu utama ----------
+    # ---------- menu ----------
 
     def menu_perangkat(self) -> None:
-        self.menu("PERANGKAT", [
-            ("Tambah perangkat", self.tambah_perangkat),
-            ("Daftar perangkat", self.daftar_perangkat),
-            ("Cari perangkat", self.cari_perangkat),
-            ("Ubah IP", self.ubah_ip),
-            ("Ubah status online/offline", self.ubah_status),
-            ("Hapus perangkat", self.hapus_perangkat),
+        self.menu("Perangkat", [
+            ("Tambah perangkat", self.tambah_perangkat, "PC / Router / Switch"),
+            ("Daftar perangkat", self.daftar_perangkat, "tabel semua perangkat"),
+            ("Cari perangkat", self.cari_perangkat, "detail + interface"),
+            ("Ubah IP", self.ubah_ip, "per interface"),
+            ("Ubah status", self.ubah_status, "online / offline"),
+            ("Hapus perangkat", self.hapus_perangkat, "beserta interfacenya"),
         ])
 
     def menu_interface(self) -> None:
-        self.menu("INTERFACE", [
-            ("Tambah interface", self.tambah_interface),
-            ("Daftar interface", self.daftar_interface),
-            ("Ubah interface", self.ubah_interface),
-            ("Hapus interface", self.hapus_interface),
+        self.menu("Interface", [
+            ("Tambah interface", self.tambah_interface, "eth1 / port2 ..."),
+            ("Daftar interface", self.daftar_interface, "per perangkat"),
+            ("Ubah interface", self.ubah_interface, "IP / prefix / status"),
+            ("Hapus interface", self.hapus_interface, ""),
         ])
 
     def menu_koneksi(self) -> None:
-        self.menu("KONEKSI", [
-            ("Hubungkan perangkat", self.hubungkan),
-            ("Putuskan koneksi", self.putuskan),
-            ("Daftar koneksi", self.daftar_koneksi),
+        self.menu("Koneksi", [
+            ("Hubungkan perangkat", self.hubungkan, "kabel antar interface"),
+            ("Putuskan koneksi", self.putuskan, "pilih dari daftar"),
+            ("Daftar koneksi", self.daftar_koneksi, ""),
         ])
 
     def menu_routing(self) -> None:
-        self.menu("ROUTING", [
-            ("Tambah rute", self.tambah_rute),
-            ("Daftar rute", self.daftar_rute),
-            ("Hapus rute", self.hapus_rute),
+        self.menu("Routing", [
+            ("Tambah rute", self.tambah_rute, "rute statis router"),
+            ("Daftar rute", self.daftar_rute, "per router"),
+            ("Hapus rute", self.hapus_rute, "pilih dari daftar"),
         ])
 
     def menu_utama(self) -> None:
+        opsi = [
+            ("1", "Perangkat", "tambah / daftar / ubah / hapus"),
+            ("2", "Interface", "tambah / daftar / ubah / hapus"),
+            ("3", "Koneksi", "hubungkan / putuskan / daftar"),
+            ("4", "Routing", "tambah / daftar / hapus rute"),
+            ("5", "Kirim paket", "simulasi jejak hop"),
+            ("6", "Riwayat", "log pengiriman"),
+            ("0", "Keluar", ""),
+        ]
+        aksi: dict[str, Callable[[], None]] = {
+            "1": self.menu_perangkat,
+            "2": self.menu_interface,
+            "3": self.menu_koneksi,
+            "4": self.menu_routing,
+            "5": lambda: self.jalankan("Paket", "Kirim paket", self.kirim_paket),
+            "6": lambda: self.jalankan("Riwayat", "Riwayat pengiriman", self.riwayat),
+        }
+        pintasan = [("1-6", "pilih menu"), ("0", "keluar"), ("Ctrl+C", "hentikan")]
         while True:
-            print("\n=== SIMULASI JARINGAN KOMPUTER ===")
-            print("1. Perangkat  (tambah / daftar / ubah / hapus)")
-            print("2. Interface  (tambah / daftar)")
-            print("3. Koneksi    (hubungkan / putuskan / daftar)")
-            print("4. Routing    (tambah rute / daftar rute)")
-            print("5. Kirim paket")
-            print("6. Riwayat pengiriman")
-            print("0. Keluar")
-            pilihan = tanya("Pilihan: ")
+            self.layar_menu("Beranda", tampilan.panel_menu("Menu", opsi), self.ringkasan(), pintasan)
+            try:
+                pilihan = self.tanya("Pilih", choices=[k for k, _l, _k in opsi], show_choices=False)
+            except Kembali:
+                continue
             if pilihan == "0":
-                print("Terima kasih. Sampai jumpa.")
+                self.ok("Terima kasih. Sampai jumpa.")
                 return
-            if pilihan == "1":
-                self.menu_perangkat()
-            elif pilihan == "2":
-                self.menu_interface()
-            elif pilihan == "3":
-                self.menu_koneksi()
-            elif pilihan == "4":
-                self.menu_routing()
-            elif pilihan == "5":
-                self.jalankan(self.kirim_paket)
-            elif pilihan == "6":
-                self.jalankan(self.riwayat)
-            else:
-                print("Pilihan tidak valid.")
-            if self.keluar:
-                return
+            aksi[pilihan]()
 
 
 def main() -> int:
+    console = tampilan.buat_console()
     database = Database("jaringan.db")
     database.inisialisasi()
-    aplikasi = Aplikasi(JaringanService(database))
+    aplikasi = Aplikasi(JaringanService(database), console, "jaringan.db")
     try:
         aplikasi.menu_utama()
     except (KeyboardInterrupt, EOFError):
-        print("\nProgram dihentikan.")
-        return 0
+        console.print()
+        console.print(tampilan.pesan_info("Program dihentikan."))
     return 0
 
 
