@@ -1,13 +1,16 @@
 """Entry point TUI (Rich, tema Dracula sederhana).
 
 Isi modul ini hanya: pembacaan input, pemanggilan service, penanganan exception,
-dan pencetakan hasil. Bentuk tampilan ada di tampilan.py.
+dan pencetakan hasil. Bentuk tampilan ada di tampilan.py. Modul lain (service,
+model, repository) dipakai apa adanya; pengecekan tambahan di sini hanya untuk
+mencegah input yang membuat program crash atau basis data tidak bisa dimuat.
 
-Jalankan dari folder src/:  python main.py
+Jalankan dari folder src/:  python main.py   (perlu: pip install rich)
 """
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from typing import Any, Callable, Optional, Sequence
 
@@ -16,7 +19,7 @@ try:
     from rich.markup import escape
     from rich.prompt import Confirm, IntPrompt, Prompt
 except ModuleNotFoundError:
-    sys.exit("Modul 'rich' belum terpasang. Jalankan: pip install -r requirements.txt")
+    sys.exit("Modul 'rich' belum terpasang. Jalankan: pip install rich")
 
 import tampilan
 from database import Database
@@ -31,6 +34,10 @@ PERINTAH_KEMBALI = "kembali"
 
 class Kembali(Exception):
     """Pengguna membatalkan isian dan ingin kembali ke menu."""
+
+
+class InputDitolak(Exception):
+    """Input ditolak TUI sebelum dikirim ke service, dengan alasan yang terbaca."""
 
 
 class _BisaKembali:
@@ -139,19 +146,76 @@ class Aplikasi:
         self.console.print(layout, height=tinggi)
 
     def petunjuk_perangkat(self, router_saja: bool = False) -> None:
+        daftar = self.service.daftar_perangkat()
         if router_saja:
-            nama = [router.nama for router in self.service.daftar_router()]
+            # perangkat yang punya tabel rute (Router), tanpa membandingkan nama tipe
+            nama = [p.nama for p in daftar if hasattr(p, "daftar_rute")]
             self.info("Router tersedia: " + (", ".join(nama) or "belum ada router"))
             return
-        nama = [perangkat.nama for perangkat in self.service.daftar_perangkat()]
-        if nama:
-            self.info("Perangkat tersedia: " + ", ".join(nama))
+        if daftar:
+            self.info("Perangkat tersedia: " + ", ".join(p.nama for p in daftar))
 
     def petunjuk_interface(self, nama_perangkat: str) -> list[str]:
         """Tampilkan interface milik perangkat; sekaligus memastikan perangkatnya ada."""
         daftar = [iface.nama for iface in self.service.daftar_interface(nama_perangkat)]
         self.info(f"Interface {nama_perangkat}: " + (", ".join(daftar) or "belum ada"))
         return daftar
+
+    def pastikan_mac_baru(self, mac: str) -> None:
+        """MAC ganda lolos ke DB dan memicu IntegrityError, jadi dicek dulu di sini."""
+        for perangkat in self.service.daftar_perangkat():
+            for iface in perangkat.daftar_interface:
+                if iface.mac == mac:
+                    raise InputDitolak(
+                        f"MAC {mac} sudah dipakai {perangkat.nama}:{iface.nama}."
+                    )
+
+    def pastikan_port_kosong(self, nama_perangkat: str, nama_iface: str) -> None:
+        """Satu port hanya untuk satu kabel; service belum menolak port yang sudah terpakai."""
+        for iface in self.service.daftar_interface(nama_perangkat):
+            if iface.nama == nama_iface and iface.tetangga:
+                lawan = iface.tetangga[0]
+                raise InputDitolak(
+                    f"Port {nama_perangkat}:{nama_iface} sudah tersambung ke "
+                    f"{lawan.perangkat.nama}:{lawan.nama}. Putuskan dulu koneksinya."
+                )
+
+    def pastikan_tidak_dipakai_rute(self, nama_perangkat: str, nama_iface: str) -> None:
+        """Menghapus interface keluar sebuah rute membuat topologi gagal dimuat ulang."""
+        perangkat = self.service.cari_perangkat(nama_perangkat)
+        dipakai = [r for r in getattr(perangkat, "daftar_rute", []) if r[3] == nama_iface]
+        if dipakai:
+            network, prefix, next_hop, _iface = dipakai[0]
+            raise InputDitolak(
+                f"Interface {nama_iface} masih dipakai {len(dipakai)} rute "
+                f"(mis. {network}/{prefix} via {next_hop}). Hapus rutenya dulu di menu Routing."
+            )
+
+    def koneksi_ber_id(self) -> list[tuple[int, Any]]:
+        """Pasangan (id basis data, koneksi) untuk aksi putuskan.
+
+        service.putuskan() meminta id koneksi, tetapi daftar_koneksi() tidak
+        menyertakannya. Keduanya dibaca dalam satu koneksi baca lewat objek milik
+        service (SQL tetap di repository.py). Urutannya sama karena muat_topologi
+        membangun koneksi dari koneksi_repo.semua() yang terurut menurut id.
+        """
+        with self.service.db.baca() as conn:
+            daftar = self.service.muat_topologi(conn).daftar_koneksi
+            baris = self.service.koneksi_repo.semua(conn)
+        if len(daftar) != len(baris):
+            raise InputDitolak("Data koneksi tidak sinkron dengan basis data.")
+        return [(int(b["id"]), koneksi) for b, koneksi in zip(baris, daftar)]
+
+    def rute_ber_id(self, nama_router: str) -> list[tuple[int, tuple[str, int, str, str]]]:
+        """Pasangan (id basis data, rute) milik satu router untuk aksi hapus rute."""
+        self.service.daftar_rute(nama_router)  # memastikan perangkat ada dan berupa router
+        with self.service.db.baca() as conn:
+            perangkat = self.service.perangkat_repo.cari_nama(conn, nama_router)
+            baris = self.service.rute_repo.per_perangkat(conn, int(perangkat["id"]))
+        return [
+            (int(b["id"]), (b["network"], int(b["prefix"]), b["next_hop"], b["iface"]))
+            for b in baris
+        ]
 
     # ---------- kerangka menu ----------
 
@@ -167,10 +231,14 @@ class Aplikasi:
             aksi()
         except (Kembali, KeyboardInterrupt):
             return
-        except JaringanError as galat:
+        except (JaringanError, InputDitolak) as galat:
             self.hasil(tampilan.pesan_galat(str(galat)))
         except ValueError:
             self.hasil(tampilan.pesan_galat("input harus berupa angka."))
+        except sqlite3.Error as galat:
+            self.hasil(tampilan.pesan_galat(f"basis data menolak perubahan ({galat})."))
+        except Exception as galat:  # jaring terakhir: program tidak boleh keluar dengan traceback
+            self.hasil(tampilan.pesan_galat(f"kesalahan tak terduga {type(galat).__name__}: {galat}"))
         self.jeda()
 
     def menu(self, tab: str, opsi: Sequence[Opsi]) -> None:
@@ -205,6 +273,7 @@ class Aplikasi:
         nama = self.tanya("Hostname")
         ip = self.tanya_opsional("IP [redup](kosongkan untuk switch tanpa IP)[/]")
         mac = self.tanya("MAC [redup](AA:BB:CC:DD:EE:FF)[/]")
+        self.pastikan_mac_baru(mac)
         prefix = self.angka("Prefix", default=24)
         perangkat = self.service.tambah_perangkat(tipe, nama, ip, mac, prefix)
         self.ok(f"Perangkat ditambahkan: {perangkat.info()}")
@@ -256,7 +325,8 @@ class Aplikasi:
         nama = self.tanya("Hostname perangkat")
         self.petunjuk_interface(nama)
         nama_iface = self.tanya("Nama interface baru [redup](eth1 / port2)[/]")
-        mac = self.tanya("MAC")
+        mac = self.tanya("MAC [redup](AA:BB:CC:DD:EE:FF)[/]")
+        self.pastikan_mac_baru(mac)
         ip = self.tanya_opsional("IP [redup](kosongkan bila tanpa IP)[/]")
         prefix = self.angka("Prefix", default=24)
         iface = self.service.tambah_interface(nama, nama_iface, mac, ip, prefix)
@@ -289,6 +359,7 @@ class Aplikasi:
         nama = self.tanya("Hostname perangkat")
         self.petunjuk_interface(nama)
         nama_iface = self.tanya("Nama interface")
+        self.pastikan_tidak_dipakai_rute(nama, nama_iface)
         self.service.hapus_interface(nama, nama_iface)
         self.ok(f"Interface {nama}:{nama_iface} dihapus.")
 
@@ -299,15 +370,17 @@ class Aplikasi:
         a = self.tanya("Perangkat A")
         self.petunjuk_interface(a)
         iface_a = self.tanya("Interface A")
+        self.pastikan_port_kosong(a, iface_a)
         b = self.tanya("Perangkat B")
         self.petunjuk_interface(b)
         iface_b = self.tanya("Interface B")
+        self.pastikan_port_kosong(b, iface_b)
         bandwidth = self.angka("Bandwidth Mbps", default=100)
         koneksi = self.service.hubungkan(a, iface_a, b, iface_b, bandwidth)
         self.ok(f"Terhubung: {koneksi}")
 
     def putuskan(self) -> None:
-        daftar = self.service.daftar_koneksi_ber_id()
+        daftar = self.koneksi_ber_id()
         if not daftar:
             self.info("Belum ada koneksi.")
             return
@@ -329,9 +402,9 @@ class Aplikasi:
     def tambah_rute(self) -> None:
         self.petunjuk_perangkat(router_saja=True)
         nama = self.tanya("Hostname router")
-        rute = self.service.daftar_rute_ber_id(nama)
+        rute = self.service.daftar_rute(nama)
         if rute:
-            self.cetak(tampilan.panel(tampilan.tabel_rute([r for _id, r in rute]), f"Rute {nama} saat ini"))
+            self.cetak(tampilan.panel(tampilan.tabel_rute(rute), f"Rute {nama} saat ini"))
         network = self.tanya("Network tujuan [redup](contoh 192.168.10.0)[/]")
         prefix = self.angka("Prefix", default=24)
         next_hop = self.tanya("Next hop IP")
@@ -343,16 +416,16 @@ class Aplikasi:
     def daftar_rute(self) -> None:
         self.petunjuk_perangkat(router_saja=True)
         nama = self.tanya("Hostname router")
-        daftar = self.service.daftar_rute_ber_id(nama)
+        daftar = self.service.daftar_rute(nama)
         if not daftar:
             self.info("Belum ada rute.")
             return
-        self.hasil(tampilan.panel(tampilan.tabel_rute([r for _id, r in daftar]), f"Rute {nama}"))
+        self.hasil(tampilan.panel(tampilan.tabel_rute(daftar), f"Rute {nama}"))
 
     def hapus_rute(self) -> None:
         self.petunjuk_perangkat(router_saja=True)
         nama = self.tanya("Hostname router")
-        daftar = self.service.daftar_rute_ber_id(nama)
+        daftar = self.rute_ber_id(nama)
         if not daftar:
             self.info("Belum ada rute.")
             return
