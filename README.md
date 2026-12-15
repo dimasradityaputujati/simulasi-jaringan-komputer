@@ -3,7 +3,8 @@
 Aplikasi terminal berbahasa Python untuk menyimulasikan topologi jaringan kecil:
 router, switch, dan PC dihubungkan lalu saling mengirim paket. Seluruh data
 perangkat, interface, koneksi, rute, dan riwayat paket disimpan di SQLite.
-Aplikasi berjalan tanpa dependensi di luar standard library.
+Antarmuka TUI memakai library `rich` dengan tema Dracula sederhana; bagian
+lain aplikasi memakai standard library.
 
 ## Studi kasus
 
@@ -15,12 +16,16 @@ pengiriman sehingga kesalahan rute terlihat tanpa perangkat fisik.
 
 ## Menjalankan
 
-Prasyarat: Python 3.11 atau lebih baru.
+Prasyarat: Python 3.11 atau lebih baru dan library `rich`.
 
 ```bash
+pip install rich
 cd src
 python main.py
 ```
+
+Jika `rich` belum terpasang, program berhenti dengan pesan untuk menjalankan
+`pip install rich`.
 
 Basis data `jaringan.db` dibuat otomatis di folder kerja saat pertama dijalankan.
 Data tetap ada setelah program ditutup.
@@ -72,6 +77,13 @@ ada di `src/repository.py`; setiap operasi tulis memakai transaksi dengan
 
 ## Fitur
 
+- TUI `rich` layar penuh dengan header tab, panel ringkasan, menu per kategori,
+  tabel, panel hasil, dan tema Dracula.
+- Perintah `kembali` atau `Ctrl+C` pada isian mana pun untuk membatalkan aksi
+  dan kembali ke menu.
+- Validasi tambahan di TUI sebelum input dikirim ke service: MAC ganda, port
+  yang sudah tersambung, interface yang masih dipakai rute, dan sinkronisasi
+  data koneksi dengan basis data.
 - CRUD perangkat (tambah, daftar, cari, ubah IP, ubah status, hapus).
 - CRUD interface per perangkat, termasuk validasi port switch `port1`–`port24`.
 - Menghubungkan dan memutus koneksi antar interface dengan bandwidth.
@@ -79,33 +91,42 @@ ada di `src/repository.py`; setiap operasi tulis memakai transaksi dengan
 - Mengirim paket dengan jejak hop, lalu mencatat hasilnya ke `log_paket`.
 - Riwayat N pengiriman terakhir.
 
-Contoh keluaran pengiriman (data contoh):
+Contoh isi panel jejak pengiriman (data contoh):
 
 ```text
-=== SIMULASI JARINGAN KOMPUTER ===
-5. Kirim paket
-Pilihan: IP sumber: IP tujuan: Payload: Kirim 10.0.0.1 -> 10.0.0.5  (GET /index.html)
-  R1    : TTL 64 -> 63, rute via SW1 (eth0)
-  SW1   : MAC AA:BB:CC:00:00:05 belum dikenal, flood
-  PC-A  : paket diterima
-Status: TERKIRIM
+Jejak paket
+10.0.0.1 → 10.0.0.5   payload GET /index.html
+
+#  Perangkat  Keterangan
+1  R1         TTL 64 → 63, rute via SW1 (eth0)
+2  SW1        MAC AA:BB:CC:00:00:05 belum dikenal, flood
+3  PC-A       paket diterima
+
+10.0.0.1 ─▶ R1 ─▶ SW1 ─▶ PC-A                 ✓ TERKIRIM
 ```
 
 Pengiriman ke alamat yang tidak ada menampilkan pesan kesalahan yang terbaca,
 bukan traceback:
 
 ```text
-Kesalahan: Tujuan tidak ditemukan di topologi (ip=172.16.9.9)
+✗ Kesalahan: Tujuan tidak ditemukan di topologi (ip=172.16.9.9)
 ```
 
 ## Penanganan kesalahan
 
 Semua kesalahan domain mewarisi `JaringanError`: `InvalidAddressError`,
 `DeviceOfflineError`, `PacketError` (dengan turunan `TTLExpiredError`),
-`RoutingError`, `PortError`, dan `TopologyError`. Setiap kesalahan membawa konteks
-nilai yang salah. Konversi `int()` yang gagal pada nomor port dibungkus menjadi
-`PortError` dengan `raise ... from ...`, dan jalur pengiriman paket memakai re-raise
-agar jejak hop tetap dapat ditampilkan.
+`RoutingError`, `PortError`, dan `TopologyError`. Setiap exception memiliki
+`KODE` stabil, `PESAN_BAWAAN`, konteks nilai yang salah, atribut khusus sesuai
+jenisnya, `tambah_konteks()`, `to_dict()`, dan atribut `jejak` untuk menyimpan
+jejak hop paket. Konversi `int()` yang gagal pada nomor port dibungkus menjadi
+`PortError` dengan `raise ... from ...`, dan jalur pengiriman paket memakai
+re-raise agar jejak hop tetap dapat ditampilkan.
+
+TUI juga memakai dua exception alur di `main.py`: `Kembali` untuk membatalkan
+isian dan `InputDitolak` untuk menolak input sebelum diproses service. Keduanya
+ditangani bersama `JaringanError` sehingga kesalahan tampil sebagai pesan yang
+terbaca tanpa traceback.
 
 ## Struktur berkas
 
@@ -116,19 +137,19 @@ src/
 ├── database.py      koneksi SQLite, skema, transaksi
 ├── repository.py    CRUD, satu-satunya tempat SQL
 ├── service.py       logika bisnis
-└── main.py          menu TUI
+├── tampilan.py      komponen tampilan Rich tema Dracula
+└── main.py          menu TUI Rich dan penanganan input/exception
 tests/
 └── test_validasi.py unit test validasi dan exception
 ```
 
-## Pembagian tugas
+## Kontributor
 
-| Anggota | Branch | Berkas | Commit inti |
+| Kontributor | Branch | Berkas | Kontribusi utama |
 |---|---|---|---|
-| Anggota 1 | `feat/model` | `exceptions.py`, `models.py` | hierarki exception, ABC dan subclass, validasi IP/MAC |
-| Anggota 2 | `feat/repository` | `database.py`, `repository.py` | skema SQLite, transaksi, CRUD |
-| Anggota 3 | `feat/tui` | `service.py`, `main.py` | alur kirim paket, menu terminal |
-| Anggota 4 | `feat/docs` | `README.md`, `tests/` | dokumentasi dan unit test |
+| dimasradityaputujati | `main` | `models.py`, `database.py`, `repository.py`, `service.py`, `main.py` awal, `tests/`, `README.md`, `Implementasi.md` | kerangka awal dan logika aplikasi |
+| PetengSz | `feat/model` | `src/exceptions.py` | melengkapi hierarki custom exception (`KODE`, `PESAN_BAWAAN`, konteks, `jejak`, `tambah_konteks()`, `to_dict()`) |
+| balaqiang | `bala/tui-rich` | `src/main.py`, `src/tampilan.py` | TUI Rich tema Dracula, menu layar penuh, perintah kembali, validasi input TUI |
 
-Branch digabung melalui pull request, bukan commit langsung ke `main`, dengan pesan
-commit bentuk Conventional Commits.
+Branch `feat/model` dan `bala/tui-rich` digabung ke `main` melalui pull request
+dengan pesan commit bentuk Conventional Commits.
